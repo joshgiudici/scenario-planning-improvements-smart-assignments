@@ -36,7 +36,6 @@ import {
   getDeskNeighborhoodId,
   getNeighborhoodById,
   getNeighborhoodsForFloor,
-  countNeighborhoodsOnFloor,
   NEIGHBORHOOD_UNASSIGNED_COLOR,
   neighborhoodColor,
 } from './neighborhoodData.js'
@@ -71,6 +70,7 @@ const DEFAULT_DIRECTORY_FILTERS = {
   dateAdded: 'any',
   department: 'any',
   managerId: null,
+  selectedOnly: false,
 }
 
 const TEMPORARY_DRAFT_DIRECTORY_FILTERS = {
@@ -78,6 +78,7 @@ const TEMPORARY_DRAFT_DIRECTORY_FILTERS = {
   dateAdded: '7',
   department: 'any',
   managerId: null,
+  selectedOnly: false,
 }
 
 function userHasDesk(user) {
@@ -824,30 +825,13 @@ function App() {
       f.assignmentStatus !== 'any' ||
       f.dateAdded !== 'any' ||
       f.department !== 'any' ||
-      Boolean(f.managerId)
+      Boolean(f.managerId) ||
+      f.selectedOnly
     )
   }, [directoryFilters])
 
   const currentFloorLabel =
     FLOOR_OPTIONS.find((f) => f.id === currentFloorId)?.label ?? 'Floor 1'
-
-  const assignedDesksByFloor = useMemo(() => {
-    const counts = Object.fromEntries(FLOOR_OPTIONS.map((f) => [f.id, 0]))
-    for (const u of usersWithDirectoryOverrides) {
-      if (u.floorId && u.deskId) {
-        counts[u.floorId] = (counts[u.floorId] ?? 0) + 1
-      }
-    }
-    return counts
-  }, [usersWithDirectoryOverrides])
-
-  const totalDesksByFloor = useMemo(
-    () =>
-      Object.fromEntries(
-        FLOOR_OPTIONS.map((f) => [f.id, (deskLayoutByFloor[f.id] ?? []).length]),
-      ),
-    [],
-  )
 
   const directoryUsersFiltered = useMemo(() => {
     let list = usersWithDirectoryOverrides.slice()
@@ -865,13 +849,17 @@ function App() {
     if (directoryFilters.managerId) {
       list = list.filter((u) => u.managerId === directoryFilters.managerId)
     }
+    if (directoryFilters.selectedOnly) {
+      const selected = new Set(selectedUserIds)
+      list = list.filter((u) => selected.has(u.id))
+    }
     const q = directorySearchQuery.trim().toLowerCase()
     if (q) {
       list = list.filter((u) => u.name.toLowerCase().includes(q))
     }
     list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
     return list
-  }, [directoryFilters, directorySearchQuery, usersWithDirectoryOverrides])
+  }, [directoryFilters, directorySearchQuery, usersWithDirectoryOverrides, selectedUserIds])
 
   const visibleDirectoryUsers = useMemo(
     () => directoryUsersFiltered.slice(0, visibleDirectoryUserCount),
@@ -1021,18 +1009,19 @@ function App() {
 
   const isNeighborhoodsView = draftViewTab === 'neighborhoods'
 
-  const floorPickerMetaForFloor = useCallback(
-    (floorId) => {
-      if (isNeighborhoodsView) {
-        const n = countNeighborhoodsOnFloor(floorId)
-        return `${n} Neighborhood${n === 1 ? '' : 's'}`
-      }
-      const assigned = assignedDesksByFloor[floorId] ?? 0
-      const total = totalDesksByFloor[floorId] ?? 0
-      return `${assigned} / ${total} assigned`
-    },
-    [isNeighborhoodsView, assignedDesksByFloor, totalDesksByFloor],
-  )
+  const clearSelection = () => {
+    setSelectedUserIds([])
+    setAddQueuePopoverOpen(false)
+    setDirectoryFilters((prev) => (prev.selectedOnly ? { ...prev, selectedOnly: false } : prev))
+  }
+
+  const filterToSelectedUsers = () => {
+    setDirectorySearchQuery('')
+    setDirectoryFilters({
+      ...DEFAULT_DIRECTORY_FILTERS,
+      selectedOnly: true,
+    })
+  }
 
   const handleDraftViewTabChange = (key) => {
     setDraftViewTab(key)
@@ -1044,6 +1033,9 @@ function App() {
   }
 
   const selectFloor = (floorId) => {
+    if (floorId !== currentFloorId && leftSidebarTab === 'queue') {
+      clearSelection()
+    }
     setCurrentFloorId(floorId)
     setSelectedNeighborhoodId(null)
   }
@@ -1075,12 +1067,7 @@ function App() {
     setDeskPanelOpen(true)
   }
 
-  const clearSelection = () => {
-    setSelectedUserIds([])
-    setAddQueuePopoverOpen(false)
-  }
-
-  const unassignUserIds = useCallback((userIds, { deskLabel } = {}) => {
+  const unassignUserIds = useCallback((userIds, { deskLabel, removeFromQueues = true } = {}) => {
     if (userIds.length === 0) return
 
     const usersById = new Map(usersWithDirectoryOverrides.map((u) => [u.id, u]))
@@ -1098,19 +1085,21 @@ function App() {
       return next
     })
 
-    setQueuesByFloor((prev) => {
-      let touched = false
-      const next = { ...prev }
-      for (const floorId of Object.keys(next)) {
-        const list = next[floorId] ?? []
-        const filtered = list.filter((id) => !idSet.has(id))
-        if (filtered.length !== list.length) {
-          touched = true
-          next[floorId] = filtered
+    if (removeFromQueues) {
+      setQueuesByFloor((prev) => {
+        let touched = false
+        const next = { ...prev }
+        for (const floorId of Object.keys(next)) {
+          const list = next[floorId] ?? []
+          const filtered = list.filter((id) => !idSet.has(id))
+          if (filtered.length !== list.length) {
+            touched = true
+            next[floorId] = filtered
+          }
         }
-      }
-      return touched ? next : prev
-    })
+        return touched ? next : prev
+      })
+    }
 
     setDirectoryDismissedDeskSuggestionByKey((prev) =>
       removeDismissedDeskSuggestionKeysForUserIds(prev, userIds),
@@ -1138,7 +1127,29 @@ function App() {
   }, [usersWithDirectoryOverrides, showQueueToast])
 
   const unassignSelectedUsers = () => {
-    unassignUserIds([...selectedUserIds])
+    unassignUserIds([...selectedUserIds], { removeFromQueues: false })
+    clearSelection()
+  }
+
+  const removeSelectedUsersFromQueue = () => {
+    const ids = [...selectedUserIds]
+    if (ids.length === 0) return
+    const idSet = new Set(ids)
+    const floorId = currentFloorId
+    const floorLabel = FLOOR_OPTIONS.find((f) => f.id === floorId)?.label ?? 'Floor'
+    const removedCount = (queuesByFloor[floorId] ?? []).filter((id) => idSet.has(id)).length
+
+    setQueuesByFloor((prev) => ({
+      ...prev,
+      [floorId]: (prev[floorId] ?? []).filter((id) => !idSet.has(id)),
+    }))
+
+    if (removedCount > 0) {
+      showQueueToast(
+        `${removedCount} user${removedCount === 1 ? '' : 's'} removed from queue on ${floorLabel}`,
+        { viewFloorId: floorId },
+      )
+    }
     clearSelection()
   }
 
@@ -1147,6 +1158,11 @@ function App() {
       setAddQueuePopoverOpen(false)
     }
   }, [selectedUserIds.length, addQueuePopoverOpen])
+
+  useEffect(() => {
+    if (selectedUserIds.length > 0) return
+    setDirectoryFilters((prev) => (prev.selectedOnly ? { ...prev, selectedOnly: false } : prev))
+  }, [selectedUserIds.length])
 
   const selectedUsers = selectedUserIds
     .map((id) => usersWithDirectoryOverrides.find((u) => u.id === id))
@@ -1159,10 +1175,21 @@ function App() {
 
   const queuedUsersForCurrentFloor = useMemo(() => {
     const ids = queuesByFloor[currentFloorId] ?? []
-    return ids
+    let users = ids
       .map((id) => usersWithDirectoryOverrides.find((u) => u.id === id))
       .filter(Boolean)
-  }, [queuesByFloor, currentFloorId, usersWithDirectoryOverrides])
+    if (directoryFilters.selectedOnly) {
+      const selected = new Set(selectedUserIds)
+      users = users.filter((u) => selected.has(u.id))
+    }
+    return users
+  }, [
+    queuesByFloor,
+    currentFloorId,
+    usersWithDirectoryOverrides,
+    directoryFilters.selectedOnly,
+    selectedUserIds,
+  ])
 
   const queuedUserIdsForCurrentFloor = useMemo(
     () => queuedUsersForCurrentFloor.map((u) => u.id),
@@ -1367,6 +1394,7 @@ function App() {
     const snapshotSeen = new Set(prevListSnapshot)
     const newlyAddedIds = userIds.filter((id) => !snapshotSeen.has(id))
     const newlyCount = newlyAddedIds.length
+    const movedIds = new Set(userIds)
 
     setQueuesByFloor((prev) => {
       const list = [...(prev[floorId] ?? [])]
@@ -1377,7 +1405,16 @@ function App() {
           list.push(id)
         }
       }
-      return { ...prev, [floorId]: list }
+      const next = { ...prev, [floorId]: list }
+      for (const otherFloorId of Object.keys(next)) {
+        if (otherFloorId === floorId) continue
+        const otherList = next[otherFloorId] ?? []
+        const filtered = otherList.filter((id) => !movedIds.has(id))
+        if (filtered.length !== otherList.length) {
+          next[otherFloorId] = filtered
+        }
+      }
+      return next
     })
     if (newlyAddedIds.length > 0) {
       setDirectoryDismissedDeskSuggestionByKey((prev) =>
@@ -1440,15 +1477,15 @@ function App() {
       skipSegmentChangeRef.current = false
       return
     }
+    if (value !== leftSidebarTab) {
+      clearSelection()
+    }
     setLeftSidebarTab(value)
   }
 
   const handleDirectoryRowPointerDown = (e, user) => {
     if (leftSidebarTab !== 'directory' && leftSidebarTab !== 'queue') return
     if (e.pointerType === 'mouse' && e.button !== 0) return
-
-    const pointerDownTab = leftSidebarTab
-    const sourceQueueFloorId = currentFloorId
 
     const usersToDrag =
       selectedUserIds.includes(user.id) && selectedUserIds.length > 1
@@ -1580,17 +1617,6 @@ function App() {
         if (floorDropId) {
           skipFloorPickerSelectRef.current = true
           const { newlyCount, newlyAddedIds } = addUserIdsToFloorQueue(floorDropId, idsDragged)
-          if (
-            pointerDownTab === 'queue' &&
-            floorDropId !== sourceQueueFloorId &&
-            newlyAddedIds.length > 0
-          ) {
-            const strip = new Set(newlyAddedIds)
-            setQueuesByFloor((prev) => ({
-              ...prev,
-              [sourceQueueFloorId]: (prev[sourceQueueFloorId] ?? []).filter((id) => !strip.has(id)),
-            }))
-          }
           if (newlyCount > 0) {
             const remove = new Set(newlyAddedIds)
             setSelectedUserIds((prev) => prev.filter((id) => !remove.has(id)))
@@ -1900,9 +1926,7 @@ function App() {
                           <span className="floor-picker-option-label">{f.label}</span>
                           {dragChip?.floorDropHoverId === f.id ? (
                             <span className="floor-picker-option-queue-hint">Add to queue</span>
-                          ) : (
-                            <span className="floor-picker-option-meta">{floorPickerMetaForFloor(f.id)}</span>
-                          )}
+                          ) : null}
                         </button>
                       </li>
                     ))}
@@ -2092,6 +2116,21 @@ function App() {
                     </div>
                     {directoryUserFiltersActive ? (
                       <div className="directory-active-filters">
+                        {directoryFilters.selectedOnly ? (
+                          <div className="directory-filter-pill" role="status">
+                            <span className="directory-filter-pill-label">Selected</span>
+                            <button
+                              type="button"
+                              className="directory-filter-pill-dismiss"
+                              aria-label="Remove selected filter"
+                              onClick={() =>
+                                setDirectoryFilters((p) => ({ ...p, selectedOnly: false }))
+                              }
+                            >
+                              <FontAwesomeIcon icon={faXmark} className="directory-filter-pill-dismiss-icon" />
+                            </button>
+                          </div>
+                        ) : null}
                         {directoryFilters.assignmentStatus !== 'any' ? (
                           <div className="directory-filter-pill" role="status">
                             <span className="directory-filter-pill-label">
@@ -2259,6 +2298,30 @@ function App() {
                   </>
                 ) : (
                   <>
+                    {directoryFilters.selectedOnly ? (
+                      <div className="directory-active-filters">
+                        <div className="directory-filter-pill" role="status">
+                          <span className="directory-filter-pill-label">Selected</span>
+                          <button
+                            type="button"
+                            className="directory-filter-pill-dismiss"
+                            aria-label="Remove selected filter"
+                            onClick={() =>
+                              setDirectoryFilters((p) => ({ ...p, selectedOnly: false }))
+                            }
+                          >
+                            <FontAwesomeIcon icon={faXmark} className="directory-filter-pill-dismiss-icon" />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="directory-clear-all-filters"
+                          onClick={clearAllActiveFilterPills}
+                        >
+                          Clear all filters
+                        </button>
+                      </div>
+                    ) : null}
                     <div className="sidebar-sort-row">
                       <span className="sort-label">Sort by:</span>
                       <button type="button" className="sort-button">
@@ -2339,15 +2402,21 @@ function App() {
               </div>
               <SelectionSlideDrawer show={showSelectionOverlay} aria-label="Selection actions">
                 <div className="directory-selection-header">
-                  <div className="directory-selection-count" aria-live="polite">
-                    {selectedUsers.length} user{selectedUsers.length === 1 ? '' : 's'} selected
-                  </div>
                   <button
                     type="button"
-                    className="directory-selection-clear-all"
+                    className="directory-selection-count directory-selection-count--link"
+                    aria-live="polite"
+                    onClick={filterToSelectedUsers}
+                  >
+                    {selectedUsers.length} user{selectedUsers.length === 1 ? '' : 's'} selected
+                  </button>
+                  <button
+                    type="button"
+                    className="directory-selection-close"
+                    aria-label="Deselect users"
                     onClick={clearSelection}
                   >
-                    Clear all
+                    <FontAwesomeIcon icon={faXmark} />
                   </button>
                 </div>
                 <Popover
@@ -2391,8 +2460,17 @@ function App() {
                 <Button block className="selected-secondary-button" onClick={unassignSelectedUsers}>
                   Unassign
                 </Button>
+                {leftSidebarTab === 'queue' ? (
+                  <Button
+                    block
+                    className="selected-secondary-button"
+                    onClick={removeSelectedUsersFromQueue}
+                  >
+                    Remove from queue
+                  </Button>
+                ) : null}
                 <Button
-                  type="link"
+                  type="text"
                   block
                   className="selected-cancel-button"
                   onClick={clearSelection}
